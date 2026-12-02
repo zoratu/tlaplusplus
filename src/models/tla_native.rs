@@ -881,9 +881,9 @@ impl Model for TlaModel {
     }
 
     fn needs_graph_liveness_check(&self) -> bool {
-        self.temporal_properties.iter().any(|(_, f)| {
-            graph_liveness_shape(f).is_some() || graph_liveness_eventually_shape(f).is_some()
-        })
+        self.temporal_properties
+            .iter()
+            .any(|(_, f)| Self::liveness_shape_handled(f))
     }
 
     fn graph_liveness_violation(
@@ -897,10 +897,10 @@ impl Model for TlaModel {
         // `¬Q` state, reachable from a P-state. Uses the exact fair-subcycle
         // search (`find_fair_accepting_subsets`), not the old maximal-SCC filter
         // (which was incomplete under strong fairness — see the tableau design).
-        if self.fairness_extraction_incomplete {
-            return None;
-        }
-        if self.spec_has_non_fairness_liveness {
+        // Spec-global soundness bail — SAME predicate the inconclusive reporter
+        // uses (so "checked vs unchecked" cannot drift). Covers
+        // fairness_incomplete / non_fairness_assumption / unresolvable_subscript.
+        if self.liveness_global_bail_reason().is_some() {
             return None;
         }
         // Avoid the (eager, full-graph) fair-subcycle search when no property has
@@ -914,29 +914,17 @@ impl Model for TlaModel {
         }
 
         // Resolve each fairness subscript to concrete state variables once (a
-        // `WF_vars(..)` with `vars == <<x,y>>` parses to `["vars"]`, which must be
-        // expanded to `["x","y"]` before projecting a state onto it). If ANY
-        // subscript cannot be resolved exactly, we cannot soundly evaluate the
-        // `<<A>>_v` tests, so leave these properties unchecked (conservative).
+        // `WF_vars(..)` with `vars == <<x,y>>` parses to `["vars"]`, expanded to
+        // `["x","y"]`). `liveness_global_bail_reason` already guaranteed every
+        // subscript resolves, so these are infallible here.
         let mut subscript_cache: HashMap<Vec<String>, Vec<String>> = HashMap::new();
         for c in &self.fairness_constraints {
             let raw: &[String] = match c {
                 FairnessConstraint::Weak { vars, .. }
                 | FairnessConstraint::Strong { vars, .. } => vars,
             };
-            match resolve_subscript_vars(&self.module, raw) {
-                Some(resolved) => {
-                    subscript_cache.insert(raw.to_vec(), resolved);
-                }
-                None => {
-                    eprintln!(
-                        "WARNING: fairness subscript {:?} could not be resolved to state \
-                         variables; graph-level liveness is left UNCHECKED for this spec \
-                         (conservative — avoids an unsound <<A>>_v verdict).",
-                        raw
-                    );
-                    return None;
-                }
+            if let Some(resolved) = resolve_subscript_vars(&self.module, raw) {
+                subscript_cache.insert(raw.to_vec(), resolved);
             }
         }
         // `<<A>>_v` subscript test: does the (resolved) subscript tuple differ
@@ -1033,37 +1021,24 @@ impl Model for TlaModel {
         // search (`find_fair_accepting_subsets`). `Q` must be *confidently* false
         // (`Some(false)`); an unevaluable state never establishes `¬Q`, so an
         // uncheckable predicate can only miss a violation, never invent one.
-        if self.fairness_extraction_incomplete {
-            return None;
-        }
-        if self.spec_has_non_fairness_liveness {
+        // Spec-global soundness bail — SAME predicate the inconclusive reporter
+        // uses (fairness_incomplete / non_fairness_assumption / unresolvable_subscript).
+        if self.liveness_global_bail_reason().is_some() {
             return None;
         }
 
         // Resolve each fairness subscript to concrete state variables once (a
-        // `WF_vars(..)` with `vars == <<x,y>>` parses to `["vars"]`, which must be
-        // expanded to `["x","y"]` before projecting a state onto it). If ANY
-        // subscript cannot be resolved exactly, we cannot soundly evaluate the
-        // `<<A>>_v` tests, so leave these properties unchecked (conservative).
+        // `WF_vars(..)` with `vars == <<x,y>>` parses to `["vars"]`, expanded to
+        // `["x","y"]`). `liveness_global_bail_reason` already guaranteed every
+        // subscript resolves, so these are infallible here.
         let mut subscript_cache: HashMap<Vec<String>, Vec<String>> = HashMap::new();
         for c in &self.fairness_constraints {
             let raw: &[String] = match c {
                 FairnessConstraint::Weak { vars, .. }
                 | FairnessConstraint::Strong { vars, .. } => vars,
             };
-            match resolve_subscript_vars(&self.module, raw) {
-                Some(resolved) => {
-                    subscript_cache.insert(raw.to_vec(), resolved);
-                }
-                None => {
-                    eprintln!(
-                        "WARNING: fairness subscript {:?} could not be resolved to state \
-                         variables; graph-level liveness is left UNCHECKED for this spec \
-                         (conservative — avoids an unsound <<A>>_v verdict).",
-                        raw
-                    );
-                    return None;
-                }
+            if let Some(resolved) = resolve_subscript_vars(&self.module, raw) {
+                subscript_cache.insert(raw.to_vec(), resolved);
             }
         }
         let v_changed = |f: u64, t: u64, vars: &[String]| -> bool {
@@ -1304,63 +1279,85 @@ impl TlaModel {
             .any(|(_, formula)| formula.is_liveness_property())
     }
 
+    /// A temporal property whose shape the graph-liveness checks actually
+    /// dispatch on. SINGLE SOURCE OF TRUTH shared by `needs_graph_liveness_check`,
+    /// both graph-liveness methods, and `liveness_inconclusive_reasons` — so the
+    /// "is this property checked?" decision cannot drift between the checker and
+    /// the inconclusive reporter (Codex review of PR #214).
+    fn liveness_shape_handled(formula: &TemporalFormula) -> bool {
+        graph_liveness_shape(formula).is_some() || graph_liveness_eventually_shape(formula).is_some()
+    }
+
+    /// The spec-global reason the graph-liveness checks leave ALL properties
+    /// unchecked (both methods `return None` up front), or `None` if the checks
+    /// run. SINGLE SOURCE OF TRUTH: both `graph_liveness_violation` and
+    /// `graph_liveness_eventually_violation` consult this instead of inlining the
+    /// guards, so the reporter reports exactly what the checker did. Order matches
+    /// the methods' bail order (Codex review #: global reasons precede the
+    /// per-property shape dispatch).
+    fn liveness_global_bail_reason(&self) -> Option<&'static str> {
+        if self.fairness_extraction_incomplete {
+            Some("fairness_incomplete")
+        } else if self.spec_has_non_fairness_liveness {
+            Some("non_fairness_assumption")
+        } else if self.fairness_constraints.iter().any(|c| {
+            let raw: &[String] = match c {
+                FairnessConstraint::Weak { vars, .. } | FairnessConstraint::Strong { vars, .. } => {
+                    vars
+                }
+            };
+            resolve_subscript_vars(&self.module, raw).is_none()
+        }) {
+            Some("unresolvable_subscript")
+        } else {
+            None
+        }
+    }
+
     /// Phase 1 of the gate-safety work (`docs/quantified-fairness-design.md`): for
     /// each LIVENESS property that the graph-liveness checks leave UNCHECKED for a
     /// soundness reason, return `(property_name, reason_code)`. The graph checks
     /// `return None` ("unchecked") — indistinguishable from "verified, no
-    /// violation" at the CLI — in exactly these cases; this method re-derives them
-    /// so the CLI can report `liveness=inconclusive` instead of a silent pass.
+    /// violation" at the CLI — in exactly these cases; this method reports them so
+    /// the CLI can print `liveness=inconclusive` instead of a silent pass.
     ///
-    /// Mirrors the bail conditions of `graph_liveness_violation` /
-    /// `graph_liveness_eventually_violation`:
-    ///   - `fairness_incomplete`: deferred quantified/parameterized fairness.
-    ///   - `non_fairness_assumption`: a non-fairness temporal conjunct in the Spec.
-    ///   - `unresolvable_subscript`: a `WF_v`/`SF_v` subscript not resolvable to
-    ///     state variables.
-    ///   - `unsupported_shape`: a liveness property whose shape no graph check
-    ///     handles (refinement, nested temporal, …).
+    /// Uses the SAME shared predicates the checker uses (`liveness_shape_handled`,
+    /// `liveness_global_bail_reason`), so the two cannot drift. Reasons:
+    ///   - a global bail reason (`fairness_incomplete` / `non_fairness_assumption`
+    ///     / `unresolvable_subscript`) for a property whose shape IS handled but
+    ///     whose spec bails globally; the global reason is reported FIRST (mirrors
+    ///     the methods' bail order — Codex review #).
+    ///   - `unsupported_shape` for a liveness obligation whose shape NO graph check
+    ///     handles (refinement, nested temporal, …) — these are never checked, so
+    ///     a silent pass would otherwise survive.
     ///
-    /// NOTE (Phase 1 scope): this reports the inconclusive set at the reporting
-    /// layer; the deeper per-property `Holds | Violated | Inconclusive(reason)`
-    /// threading through fallible oracles is Phase 2 (quantified fairness). A
-    /// property NOT listed here is either checked-and-holds or has its violation in
-    /// `outcome.violation`.
+    /// NOTE (Phase 1 scope): the deeper per-property `Holds | Violated |
+    /// Inconclusive(reason)` threaded through fallible oracles is Phase 2. A
+    /// property NOT listed here is checked (holds, or its violation is in
+    /// `outcome.violation`).
     pub fn liveness_inconclusive_reasons(&self) -> Vec<(String, &'static str)> {
         let mut out = Vec::new();
-        // Spec-global bail reasons (these make EVERY graph check return None).
-        let global_reason: Option<&'static str> = if self.fairness_extraction_incomplete {
-            Some("fairness_incomplete")
-        } else if self.spec_has_non_fairness_liveness {
-            Some("non_fairness_assumption")
-        } else if self
-            .fairness_constraints
-            .iter()
-            .any(|c| {
-                let raw: &[String] = match c {
-                    FairnessConstraint::Weak { vars, .. }
-                    | FairnessConstraint::Strong { vars, .. } => vars,
-                };
-                resolve_subscript_vars(&self.module, raw).is_none()
-            })
-        {
-            Some("unresolvable_subscript")
-        } else {
-            None
-        };
+        let global_reason = self.liveness_global_bail_reason();
 
         for (name, formula) in &self.temporal_properties {
-            if !formula.is_liveness_property() {
-                continue; // safety-shaped temporal conjuncts aren't liveness obligations here
-            }
-            let handled = graph_liveness_shape(formula).is_some()
-                || graph_liveness_eventually_shape(formula).is_some();
-            if !handled {
+            if Self::liveness_shape_handled(formula) {
+                // A handled shape: inconclusive iff the spec bails globally. Report
+                // the global reason FIRST (the methods check it before the shape).
+                if let Some(reason) = global_reason {
+                    out.push((name.clone(), reason));
+                }
+                // else: genuinely checked (holds, or violation in outcome.violation).
+            } else if formula.is_liveness_property() {
+                // A liveness obligation whose shape NO graph check handles → never
+                // checked → must be reported, else it is a silent pass. (The
+                // handled-shape test above is applied FIRST, so a handled formula
+                // that `is_liveness_property` happens not to recognize — e.g.
+                // `[](P => <>Q)`, an `Always`, which that predicate lacks an arm
+                // for — is still classified as handled, not dropped here.)
                 out.push((name.clone(), "unsupported_shape"));
-            } else if let Some(reason) = global_reason {
-                out.push((name.clone(), reason));
             }
-            // else: handled AND no global bail → genuinely checked (holds, or its
-            // violation is reported through outcome.violation).
+            // else: not a liveness obligation and not a handled shape (a pure box
+            // safety temporal, a fairness term) — not a liveness verdict, skip.
         }
         out
     }

@@ -716,10 +716,10 @@ pub(crate) fn handle(
 
         println!("violation=false");
         println!();
-        println!("Model checking completed successfully!");
 
         // Fail-closed for a gate: no violation, but a liveness property was left
         // unchecked for a soundness reason. Exit 2 (distinct from a violation's 1).
+        // Printed BEFORE the "success" line so the output is not misleading.
         if fail_on_inconclusive && !liveness_inconclusive.is_empty() {
             eprintln!(
                 "ERROR: {} liveness property(ies) INCONCLUSIVE (unchecked) and \
@@ -728,6 +728,7 @@ pub(crate) fn handle(
             );
             std::process::exit(2);
         }
+        println!("Model checking completed successfully!");
     }
     Ok(())
 }
