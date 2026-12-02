@@ -1,6 +1,41 @@
 # Quantified / parameterized fairness — design
 
-Status: design (pre-implementation). Follows the tableau liveness rewrite
+> **Codex design-review (2026-12-02): design-needs-changes.** The core semantics
+> (`taken`/`enabled` via direct eval) and the closure architecture are sound, but
+> the review found real soundness holes. REQUIRED CORRECTIONS, folded into a
+> revised two-phase plan at the end of this doc:
+> 1. Represent each constraint by a resolved **semantic action plan** (compiled
+>    action AST + bound environment incl. `TlaValue` args/model-values + compiled
+>    subscript), NOT rendered text + a `parameterized: bool`.
+> 2. Build an **independent `Enabled_c` state set** — `ENABLED <<A(c)>>_v`'s witness
+>    successor need not be a recorded graph edge, so it CANNOT be derived from the
+>    `Taken_c` edge set.
+> 3. Make the `taken`/`enabled` oracles **fallible** (`Result<bool, Inconclusive>`),
+>    never eval-error-as-`false` (that flips verdicts).
+> 4. Route by **semantic representability, not "came from expansion"**: directly
+>    authored `WF_v(Step(a))`, `WF_v(A \/ B)`, `WF_v(\E n : Step(n))` (ONE
+>    disjunctive-action constraint, *not* a per-instance conjunction), aliased/
+>    `LET`-bound, and overlapping-`Next`-disjunct actions ALL need direct eval.
+>    "Non-parameterized" does not establish the label-index invariant.
+> 5. AST/env binding with lexical scope, dependent-domain support, binder
+>    shadowing, and supported-conjunction validation.
+> 6. Clear `fairness_extraction_incomplete` only after extraction + action/subscript
+>    resolution + oracle prep + property support ALL succeed.
+> 7. Replace the `Option<Self::State>`/`Cell<bool>` verdict with a **typed
+>    per-property result** `Holds | Violated(cex) | Inconclusive(reason)`, aggregated
+>    without losing mixed outcomes.
+> 8. The 1-state guardrail: NOT "one state while `ENABLED Next`" (false for
+>    `Next == UNCHANGED vars`) — detect a successfully-evaluated **state-changing
+>    `<<Next>>_vars` successor with no normalized graph edge** (under-exploration).
+> 9. Specify graph **normalization + exact state matching** (fingerprint only as a
+>    lookup accelerator; collisions/VIEW/symmetry canonicalization); gate `VIEW` /
+>    symmetry / state-action constraints as **inconclusive** unless proven
+>    liveness-preserving.
+> 10. Add a finite-expansion / evaluation **resource budget** (domain-size +
+>     work limits) → `Inconclusive(resource_limit)`, never OOM or dropped instances.
+
+Status: design (pre-implementation; corrections above pending a re-review).
+Follows the tableau liveness rewrite
 (`docs/liveness-tableau-design.md`). Unblocks Fermion's real liveness specs
 (per-node `\A n \in Nodes : WF_v(Step(n))`), currently left UNCHECKED-with-warning
 because the old SCC checker — and the shipped tableau's label-indexed primitives —
@@ -118,10 +153,41 @@ class too (a run that explored 1 state while `Next` is enabled is inconclusive).
 - Re-run all existing liveness specs + discriminators (no regression; the
   non-parameterized path is unchanged).
 
-## Rollout
+## Rollout — revised two-phase plan (post-review)
 
-Expansion + the closure refactor + direct-eval + the inconclusive signal land
-together (the expansion is only sound once direct-eval exists). Behind the same
-entry points; `find_fair_accepting_subsets`'s SF-pruning core is untouched.
-Codex design-review THIS doc, then implement, then Codex impl-review, then
-diff_tlc CI. New PR stacked on #213.
+The review showed the typed-result + inconclusive machinery (corrections #3, #7,
+#8) is a *foundation* the quantified-fairness feature builds on (clearing the
+incomplete flag flips a property from `Inconclusive` to `Holds`/`Violated`), and
+it independently delivers the peer's gate-safety ask. So split:
+
+**Phase 1 — typed liveness result + inconclusive signal (smaller, foundational).**
+- Introduce a per-property `LivenessOutcome = Holds | Violated(cex) |
+  Inconclusive(reason)` threaded out of the graph-liveness path, replacing the
+  `Option<State>` + `Cell`-style tracking (correction #7). Reasons:
+  `fairness_incomplete`, `non_fairness_assumption`, `unresolvable_subscript`,
+  `unsupported_shape`, `view_or_symmetry`, `under_exploration`, `resource_limit`.
+- `run-tla`: additive `liveness=inconclusive` line(s) with a stable property id +
+  reason code; `--fail-on-inconclusive` makes it exit non-zero (default off, no
+  contract change). Gate-safe.
+- The 1-state/under-exploration detector per correction #8 (state-changing
+  `<<Next>>_vars` successor with no graph edge), reported as
+  `Inconclusive(under_exploration)`.
+- Gate `VIEW`/symmetry/constraints as `Inconclusive(view_or_symmetry)` for
+  liveness unless proven preserving (correction #9).
+This closes the "silent pass looks like a proof" hole NOW, for every deferred
+case, independent of quantified fairness.
+
+**Phase 2 — quantified/parameterized fairness (on the Phase-1 foundation).**
+- Semantic action plan per constraint (correction #1): `Indexed(label-key) |
+  WholeNext | Direct { action_ast, bound_env, subscript_ast }`, selected by
+  semantic representability (correction #4), with the fallible oracle
+  (correction #3) and independent `Enabled_c` (correction #2).
+- Finite-domain expansion with AST/env binding (corrections #5) + resource budget
+  (correction #10); clear the incomplete flag only when fully prepared
+  (correction #6). Normalized exact state matching (correction #9).
+- The tableau closures become `Result<bool, Inconclusive>`; `find_fair_accepting_
+  subsets`'s SF-pruning core stays, lifted to propagate the inconclusive channel.
+
+Each phase: implement → Codex impl-review → diff_tlc CI. Phase 1 is its own PR
+(stacked on #213); Phase 2 stacks on Phase 1. Re-review THIS corrected design
+before Phase 2 implementation.
