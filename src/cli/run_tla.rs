@@ -40,6 +40,7 @@ pub(crate) fn handle(
     dump: Option<std::path::PathBuf>,
     dump_format: String,
     difftrace: bool,
+    fail_on_inconclusive: bool,
     runtime: crate::cli::args::RuntimeArgs,
     storage: crate::cli::args::StorageArgs,
     s3: crate::cli::args::S3Args,
@@ -538,6 +539,16 @@ pub(crate) fn handle(
         all_violations_display.push(v);
     }
 
+    // Gate-safety (Phase 1): report liveness properties left UNCHECKED for a
+    // soundness reason as `liveness=inconclusive`, so a CI gate does not mistake an
+    // unchecked property for a verified pass. Additive — does not change the
+    // `violation=...` contract. With `--fail-on-inconclusive`, an inconclusive
+    // liveness result makes the run exit non-zero (2) when there is no violation.
+    let liveness_inconclusive = model_for_liveness.liveness_inconclusive_reasons();
+    for (prop, reason) in &liveness_inconclusive {
+        println!("liveness=inconclusive (property={prop} reason={reason})");
+    }
+
     if !all_violations_display.is_empty() {
         println!(
             "violation=true ({} violations found)",
@@ -706,6 +717,17 @@ pub(crate) fn handle(
         println!("violation=false");
         println!();
         println!("Model checking completed successfully!");
+
+        // Fail-closed for a gate: no violation, but a liveness property was left
+        // unchecked for a soundness reason. Exit 2 (distinct from a violation's 1).
+        if fail_on_inconclusive && !liveness_inconclusive.is_empty() {
+            eprintln!(
+                "ERROR: {} liveness property(ies) INCONCLUSIVE (unchecked) and \
+                 --fail-on-inconclusive is set; exiting 2.",
+                liveness_inconclusive.len()
+            );
+            std::process::exit(2);
+        }
     }
     Ok(())
 }

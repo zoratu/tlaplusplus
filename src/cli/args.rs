@@ -461,6 +461,14 @@ pub(crate) enum Command {
         /// Show only changed variables in error traces (like TLC's -difftrace)
         #[arg(long, default_value_t = false)]
         difftrace: bool,
+        /// Exit non-zero (2) when a liveness property is left INCONCLUSIVE
+        /// (unchecked for a soundness reason: incomplete/quantified fairness, a
+        /// non-fairness temporal assumption, an unresolvable subscript, or an
+        /// unsupported shape). Lets a CI gate fail-closed instead of mistaking an
+        /// unchecked property for a verified pass. Default off (unchanged exit
+        /// behaviour for other consumers).
+        #[arg(long, default_value_t = false)]
+        fail_on_inconclusive: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
         #[command(flatten)]
