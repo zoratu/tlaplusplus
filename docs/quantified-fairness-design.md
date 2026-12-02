@@ -41,6 +41,16 @@ Follows the tableau liveness rewrite
 because the old SCC checker — and the shipped tableau's label-indexed primitives —
 collapse `Step(a)` and `Step(b)` to the head label `Step`.
 
+---
+> **SUPERSEDED (sections below up to "Rollout") by Revision 2 at the end of this
+> doc.** The first draft (boolean closures, textual substitution,
+> `parameterized: bool`, fingerprint-only equality) is kept only for motivation /
+> history. Codex's second design review (2026-12-02, design-needs-changes) found
+> the doc carried two incompatible plans; Revision 2 is the single authoritative
+> spec. Read "Why the label index can't do it" and "Direct per-instance action
+> semantics" for intuition, then skip to **Revision 2**.
+---
+
 ## Why the label index can't do it
 
 The transition labeller (`evaluate_next_states_labeled_with_instances` →
@@ -191,3 +201,155 @@ case, independent of quantified fairness.
 Each phase: implement → Codex impl-review → diff_tlc CI. Phase 1 is its own PR
 (stacked on #213); Phase 2 stacks on Phase 1. Re-review THIS corrected design
 before Phase 2 implementation.
+
+---
+
+# Revision 2 (authoritative spec — post second design review)
+
+This is the single plan to implement. It supersedes everything above except the
+two intuition sections. It addresses the five blocking corrections: Indexed
+routing rule, lexical expansion grammar+algorithm, transactional preparation +
+oracle-error propagation, exact normalization/matching, evaluator-enforced budget.
+
+## 0. Transactional preparation, not a mutable flag
+
+Phase-2 output is a `LivenessPrep` VALUE, not a mutated `fairness_extraction_incomplete`:
+
+```
+enum PreparedConstraint { Indexed{key, subscript}, WholeNext{subscript}, Direct(DirectPlan) }
+struct LivenessPrep {
+    constraints: Vec<PreparedConstraint>,   // fully prepared, or ↓
+    status: PrepStatus,                      // Ready | Inconclusive(reason)
+}
+```
+
+`LivenessPrep::prepare(model, budget) -> LivenessPrep` runs ALL of: grammar-check
++ expand fairness syntax, resolve each action+subscript lexically, route each
+constraint, build every Direct taken/enabled set (or install the lazy-error
+policy), under the budget. It is Ready ONLY if every step succeeded; any failure
+yields `Inconclusive(reason)` and discards partial work. The graph-liveness
+checks take a `&LivenessPrep`: `Ready` -> run with `constraints`; `Inconclusive(r)`
+-> return that reason for every property (feeding Phase-1's per-property outcome
+without overwriting an independent Holds/Violated of a *different*, already-checked
+property). No global mutable flag; `fairness_extraction_incomplete` is replaced by
+this per-run prepared value.
+
+## 1. Indexed routing rule (when the label index is sound)
+
+Route a constraint `WF_v(A)` / `SF_v(A)` to `Indexed` ONLY when the label index
+provably represents `A` faithfully; else `Direct`; if neither is decidable,
+`Inconclusive(unsupported_shape)`. Conservative decidable test — `Indexed` iff ALL:
+
+- `A` is a single head identifier with NO arguments (`A`, or `Next` -> `WholeNext`),
+  i.e. `extract_action_name(A) == A` and `A` has no `(...)`;
+- that head names exactly one top-level `Next` disjunct (no other disjunct shares
+  the head — no overlap), checked against `split_action_disjuncts(Next)` +
+  `extract_action_name` per disjunct;
+- `A` is not alias/`LET`/operator-parameter bound to something the head hides.
+
+Anything parameterized (`Step(c)`), disjunctive (`A \/ B`), quantified-in-action
+(`\E n : Step(n)` — ONE constraint over that whole action), aliased, or
+overlapping -> `Direct`. This makes the existing fast path opt-IN under proof and
+is a no-op for the current corpus (all its fairness is single-head or WholeNext).
+
+## 2. Lexical expansion grammar + algorithm
+
+Supported fairness-formula grammar (anything outside -> `Inconclusive(unsupported_shape)`,
+never a stronger extracted conjunction):
+
+```
+F ::= WF_v(A) | SF_v(A)                         -- fairness atom
+    | F /\ F                                     -- conjunction
+    | \A x \in D : F                             -- bounded universal (D state-independent, finite)
+    | ( F )
+    | Name        where Name == F' resolves      -- definition/LET wrapper, recurse
+```
+
+Expansion = a RECURSIVE traversal carrying a lexical env (immutable frames):
+
+- `WF_v(A)`/`SF_v(A)`: emit one constraint; `A`'s free variables are resolved in
+  the current env (bound quantifier values + constants + LET), NOT by text rewrite
+  — bind them in the evaluator environment the Direct plan will use.
+- `F /\ G`: expand both under the same env.
+- `\A x \in D : F`: resolve `D` to its finite element VALUES in the current env
+  (constants/inline/earlier-bound vars — DEPENDENT domains allowed because later
+  binders see earlier frames). Multi-binder `\A x \in D1, y \in D2 : F` = nested
+  `\A x \in D1 : \A y \in D2 : F`. For each value `c`, push a frame `x|->c`
+  (shadowing an outer `x` without mutating it) and recurse. `D` NOT finitely
+  resolvable (flexible/state-dependent/infinite) -> `Inconclusive(resource_limit)`
+  or `(unsupported_shape)`. Empty `D` -> success, contributes no constraints.
+- Do NOT expand a quantifier INSIDE an action (`WF_v(\E n : Step(n))` stays ONE
+  Direct constraint whose action is the whole `\E` body).
+- `LET`/definition wrapper: resolve and recurse, preserving its lexical env.
+
+Enforce the budget INCREMENTALLY per emitted constraint / per domain element (section 5),
+never by materializing the full Cartesian product first.
+
+## 3. Direct oracle — fallible, evaluator-enforced
+
+`DirectPlan` holds the compiled action AST, the bound env (incl. `TlaValue` args,
+model values, instance context, LET frames), and the compiled subscript AST.
+
+Primitives (both fallible, both subscript-aware):
+- `taken(f,t) -> Result<bool, Inconclusive>`: evaluate `A` (bound env) at `state_f`
+  under the BUDGET; among its successors find one that EXACTLY equals `state_t`
+  (section 4); AND the subscript differs between `state_f`,`state_t` (subscript eval
+  is part of the fallible op — an eval error on either side -> `Inconclusive`).
+- `enabled(s) -> Result<bool, Inconclusive>`: evaluate `A` at `state_s` (budget);
+  `true` iff some successor changes the subscript. Computed by EVAL, independent of
+  recorded graph edges (an `ENABLED <<A(c)>>_v` witness successor need not be a
+  recorded edge — correction #2).
+
+Preparation materializes these into per-instance sets `Taken_c` (edges),
+`Enabled_c` (states) so the tableau does set lookups, each built under the
+budget; OR, if a lazy policy is chosen, the oracle evaluates on demand and any
+`Inconclusive` aborts preparation.
+
+Tableau integration: `find_fair_accepting_subsets`' `taken`/`enabled` become
+`Result<bool, Inconclusive>`. The SF-pruning core is unchanged in STRUCTURE but
+lifted to propagate the error channel: ANY `Inconclusive` from an oracle during
+the search abandons the WHOLE property as `Inconclusive(reason)` — never a partial
+Holds/Violated (a mid-search unknown could flip either verdict, so continuing is
+unsound). Properties already decided are unaffected.
+
+## 4. Exact normalization + matching (replaces fingerprint-only equality)
+
+A successor produced by `evaluate_next_states` must be matched to an explored
+graph state EXACTLY:
+1. Normalize the evaluated successor through the SAME representation pipeline as
+   explored states (canonicalization: symmetry/VIEW if applied, Seq/Function
+   normal form, etc.).
+2. Use the fingerprint ONLY to find candidate(s).
+3. Confirm EXACT structural/semantic equality on a fingerprint hit (guards against
+   collision and against a normalization mismatch).
+4. If any transformation in the pipeline is NOT known liveness-preserving for this
+   spec (VIEW/symmetry/state-constraint) -> gate the whole property
+   `Inconclusive(view_or_symmetry)` (already a Phase-1 reason).
+
+## 5. Resource budget (evaluator-enforced)
+
+A single `Budget` threaded through preparation AND every `evaluate_next_states`
+call, charged BEFORE/DURING successor generation (not after a giant `Vec` is
+built). Counters with configurable limits: expanded tuples + generated
+constraints; domain elements visited; action evaluations; successor candidates
+produced+inspected; normalization/exact comparisons; stored taken edges + enabled
+states. Any limit hit -> discard partial preparation -> `Inconclusive(resource_limit)`.
+Expansion is incremental (stream domain elements, stop at the limit), never a
+materialized Cartesian product.
+
+## 6. Test matrix (TLC-cross-checked)
+
+As in the superseded section PLUS: an empty-domain `\A n \in {} : WF..` (vacuous,
+property checked); a dependent-domain binder; a `WF_v(\E n : Step(n))` single-
+constraint case; an overlapping-Next-disjunct spec forced to Direct; a
+resource-limit spec that must report `Inconclusive(resource_limit)` not a verdict;
+and the Fermion `ReproQuantWF` flipping from inconclusive to CHECKED-and-holds.
+Re-run all existing liveness + discriminator specs (no regression — the Indexed
+path is a provable no-op for them).
+
+## 7. Rollout
+
+Single PR stacked on #214. Order: `LivenessPrep` + routing + grammar/expansion ->
+Direct oracle + budget -> normalization -> tableau error-channel lift -> tests.
+Codex impl-review at the milestone; diff_tlc CI. Re-review THIS Revision 2 design
+before implementation if the verdict was still design-needs-changes.
