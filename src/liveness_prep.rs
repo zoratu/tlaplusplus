@@ -356,14 +356,34 @@ fn parse_fairness_atom(s: &str) -> Option<(FairnessKind, Vec<String>, String)> {
     } else {
         return None;
     };
-    // `<sub>(action)`: find the first top-level `(` after the subscript.
+    // `<sub>(action)`: the subscript is everything up to the first `(`, and the
+    // action is that paren group — whose MATCHING close must be the LAST char, so
+    // nothing trails (`WF_v(A) \/ WF_v(B)` is rejected: the `(A)` close is not the
+    // end). This also correctly spans nested parens inside the action.
     let paren = rest.find('(')?;
     let sub_text = rest[..paren].trim();
-    let action = {
-        let inner = &rest[paren..];
-        let stripped = inner.strip_prefix('(')?.strip_suffix(')')?;
-        stripped.trim().to_string()
-    };
+    let bytes = rest.as_bytes();
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, &c) in bytes.iter().enumerate().skip(paren) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    // Reject if any non-whitespace follows the matching close.
+    if rest[close + 1..].trim() != "" {
+        return None;
+    }
+    let action = rest[paren + 1..close].trim().to_string();
     let subscript = parse_subscript_tokens(sub_text);
     Some((kind, subscript, action))
 }
