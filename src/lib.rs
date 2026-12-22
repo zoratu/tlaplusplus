@@ -35,6 +35,11 @@ pub mod distributed;
 pub mod fairness;
 #[cfg_attr(feature = "verus", verifier::external)]
 pub mod liveness;
+/// Quantified/parameterized fairness preparation — lexical expansion of the
+/// fairness-formula grammar (Stage 1 of `docs/quantified-fairness-design.md`).
+/// Not yet wired into the liveness verdict; a pure, unit-tested foundation.
+#[cfg_attr(feature = "verus", verifier::external)]
+pub mod liveness_prep;
 #[cfg_attr(feature = "verus", verifier::external)]
 pub mod model;
 #[cfg_attr(feature = "verus", verifier::external)]
