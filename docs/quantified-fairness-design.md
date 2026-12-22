@@ -353,3 +353,85 @@ Single PR stacked on #214. Order: `LivenessPrep` + routing + grammar/expansion -
 Direct oracle + budget -> normalization -> tableau error-channel lift -> tests.
 Codex impl-review at the milestone; diff_tlc CI. Re-review THIS Revision 2 design
 before implementation if the verdict was still design-needs-changes.
+
+---
+
+## Revision 2 addendum — final two blocking items (3rd design review)
+
+The 3rd review resolved sections 2/3/4 (lexical expansion, transactional
+prep+oracle errors, normalization). Two items close here.
+
+### A. Exact Indexed index-fidelity invariant (section 1)
+
+The single-head/sole-disjunct syntactic test is NECESSARY but not SUFFICIENT: the
+label index is built from recorded transitions, and successor DEDUPLICATION can
+drop the edge produced by disjunct `A` while keeping an identical edge `(s,t)`
+labelled by another disjunct `B` (`A: x'=1 /\ UNCHANGED y` and
+`B: x'=1 /\ y'=y` produce the same successor). Then the `A` bucket MISSES `(s,t)`
+even though `A` genuinely labels it — an unsound Indexed "not taken".
+
+Exact invariant that `Indexed` requires:
+
+> For every graph edge `(s,t)`, the `A` bucket contains `(s,t)` IFF evaluating the
+> single resolved disjunct `A` at `s` can produce `t` — regardless of whether any
+> other disjunct also produces `t` and regardless of dedup.
+
+This holds only when the transition labeller records a label for EVERY producing
+disjunct of a shared edge (multi-label edges), OR `A`'s successor set is disjoint
+from every other disjunct's on the reachable graph. Since neither is guaranteed by
+the current single-label, dedup-on-fingerprint index, the routing rule is
+TIGHTENED: `Indexed` is used ONLY when the labeller is known to satisfy the
+multi-label invariant for `A`; otherwise `A` (even single-head, sole-disjunct)
+routes to **Direct**, where `taken`/`enabled` evaluate the exact resolved `A`
+disjunct and so are correct by construction. Identity is **resolved operator
+identity** (module + instance + definition), never source spelling — two specs
+that both define `Step` in different instances are different actions.
+
+Net: Direct is the sound default; Indexed is a provable-fidelity fast path. For
+the current corpus the labeller's edges are 1:1 with disjuncts (no lossy dedup
+across distinct-head disjuncts), so the existing specs stay on the fast path and
+do not regress; a spec where fidelity cannot be proven simply pays Direct's eval
+cost (or, if that exceeds budget, reports `Inconclusive(resource_limit)`).
+
+### B. Evaluator-internal, allocation-aware budget (section 5)
+
+The multiplicity counters are necessary but do not bound work/memory INSIDE one
+counted operation (a huge `SUBSET` domain, one enormous set/seq/function value, a
+nonterminating recursive operator, deep normalization/equality over a giant
+value). The budget must therefore be enforced at evaluator granularity:
+
+- A `Budget` handle is threaded into the action evaluator, domain enumeration,
+  normalization, fingerprinting, and deep-equality used by Direct preparation —
+  reusing/extending tlaplusplus's EXISTING evaluation budget (CLAUDE.md:
+  "Evaluation budget to prevent exponential blowup in analysis") rather than a
+  parallel mechanism. It charges, with configurable limits:
+  - evaluator operator-steps and recursive-call depth/count;
+  - value nodes (or bytes) charged BEFORE allocation — a value that would exceed
+    the node/byte limit aborts construction;
+  - domain-expression construction AND enumeration (stream elements; stop at the
+    element limit before materializing the whole domain);
+  - successor construction (stream; an interruptible `evaluate_next_states` that
+    yields candidates and can stop before building an unbounded `Vec`);
+  - subscript evaluation; normalization/fingerprint/deep-equality ops;
+  - definition unfolding (WITH cycle detection — correction from the review) and
+    grammar/AST traversal during expansion.
+- Any limit hit anywhere → the evaluator returns a budget-exceeded error →
+  preparation discards partial work → `LivenessPrep::Inconclusive(resource_limit)`.
+
+Implementation note (scope honesty): instrumenting the evaluator with
+allocation-aware, streaming, interruptible accounting is itself a meaningful
+sub-project. Where the existing budget cannot *guarantee* bounded work on a single
+operation needed by Direct preparation, the sound interim is to CAP the operation
+(domain size, value size, eval steps) and, on exceeding the cap, report
+`Inconclusive(resource_limit)` — never attempt the unbounded operation. That keeps
+soundness (no OOM, no wrong verdict) while the full fine-grained budget is built
+incrementally; a capped-and-inconclusive run is strictly better than today's
+unchecked deferral.
+
+### Status
+
+With A (Direct-as-sound-default + fidelity invariant) and B (evaluator-granular,
+cap-or-budget), all five blocking corrections are addressed in the spec. Proceed
+to implementation with the usual milestone impl-review; the budget sub-project (B)
+lands incrementally behind the cap-and-inconclusive fallback so no stage ships an
+unbounded path.
