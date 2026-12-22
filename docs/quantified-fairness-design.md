@@ -1,4 +1,4 @@
-# Quantified / parameterized fairness — design
+# Quantified / parameterized fairness — design [DESIGN-APPROVED (Codex, 4th pass)]
 
 > **Codex design-review (2026-12-02): design-needs-changes.** The core semantics
 > (`taken`/`enabled` via direct eval) and the closure architecture are sound, but
